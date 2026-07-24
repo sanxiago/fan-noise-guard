@@ -24,6 +24,20 @@
 #  - The companion systemd unit's ExecStopPost also forces automatic
 #    control, so a stopped or crashed watchdog never leaves fans pinned
 #    low with nothing minding them.
+#  - Requesting a fan speed is only half the loop — temperature is also
+#    checked every poll, so the same discipline applies here: the current
+#    tier's manual speed command is re-sent every poll, not just once when
+#    the tier changes (see the main loop). This is what protects against
+#    something silently overriding or dropping the request afterward — e.g.
+#    iDRAC re-asserting its own "unsupported PCIe card" cooling floor at
+#    boot before our manual-mode command won the race — since the script
+#    would otherwise have no way to notice: it only compares its *intended*
+#    tier against the last one it set, never the hardware's actual state.
+#    Actual RPM is also read back from the BMC every poll and compared
+#    against the quietest RPM ever observed at the current tier (see
+#    check_fan_rpm), purely to log a WARNING on a sustained mismatch — a
+#    missing/failed RPM read just skips that check for the poll, it isn't
+#    fatal.
 #
 # Must run as root (ipmitool needs the raw IPMI device).
 
@@ -34,6 +48,15 @@ POLL_INTERVAL=10       # seconds between checks
 READ_TIMEOUT=5         # max seconds to wait on nvidia-smi/sensors before treating as a failed read
 LOG_TAG="fan-noise-guard"
 DRY_RUN="${DRY_RUN:-0}"   # DRY_RUN=1 ./fan-noise-guard.sh: log decisions, never touch fans
+
+# Fan-speed verification (see check_fan_rpm): how many polls to wait after a
+# tier change before trusting an RPM reading — fans take a few seconds to
+# physically spin up/down, so checking immediately would mistake that lag
+# for a mismatch. RPM_MISMATCH_RATIO_X10=14 means "more than 1.4x the
+# quietest RPM ever seen at this tier" counts as a mismatch worth
+# re-asserting over; integer math (x10) since bash has no floats.
+RPM_SETTLE_POLLS=3
+RPM_MISMATCH_RATIO_X10=14
 
 # STATS_FILE=/path/to/stats.csv ./fan-noise-guard.sh: append one CSV row per
 # poll with everything we can measure — temps, GPU load/power, whole-chassis
@@ -98,6 +121,8 @@ last_speed=-1
 tier=0   # index into SPEEDS; current committed tier (persists across polls)
 panicked=0
 panic_log_counter=0
+polls_since_tier_change=0
+declare -a tier_min_rpm=()   # quietest RPM ever observed at each tier index, learned at runtime
 
 log() {
   logger -t "$LOG_TAG" -- "$*" 2>/dev/null
@@ -123,12 +148,30 @@ read_cpu_temp() {
   ' | sort -rn | head -n1 | cut -d. -f1
 }
 
+# Average RPM across every "Fan*" SDR entry iDRAC reports — the actual
+# physical result, as opposed to the percentage we asked for. Useful since
+# speed(%) -> RPM -> airflow -> cooling is not necessarily linear. Unlike
+# the stats-only telemetry readers below, this one also feeds
+# check_fan_rpm's control decision (re-asserting a commanded speed), so
+# treat it as ground truth the same way read_gpu_temp/read_cpu_temp are —
+# it just isn't fatal on failure the way a missing temperature is.
+read_fan_rpm_avg() {
+  timeout "$READ_TIMEOUT" "$IPMI" sdr type fan 2>/dev/null | awk -F'|' '
+    {
+      gsub(/^[ \t]+|[ \t]+$/, "", $5)
+      split($5, a, " ")
+      if (a[1] ~ /^[0-9]+$/) { sum += a[1]; n++ }
+    }
+    END { if (n > 0) printf "%.0f", sum / n }
+  '
+}
+
 # --- Stats-mode telemetry readers -------------------------------------
 # All of these are best-effort and MUST NOT affect control decisions: they
 # set `stat_*` globals to blank on any failure instead of erroring, unlike
-# the safety-critical read_gpu_temp/read_cpu_temp above. A broken telemetry
-# read should never trigger emergency_response — it isn't part of the thing
-# keeping the hardware safe, just a bystander recording it.
+# the safety-critical read_gpu_temp/read_cpu_temp/read_fan_rpm_avg above. A
+# broken telemetry read should never trigger emergency_response — it isn't
+# part of the thing keeping the hardware safe, just a bystander recording it.
 
 read_gpu_extra() {
   local out
@@ -147,20 +190,6 @@ read_load1() {
 read_chassis_power() {
   timeout "$READ_TIMEOUT" "$IPMI" dcmi power reading 2>/dev/null | awk '
     /Instantaneous power reading/ { gsub(/[^0-9]/, "", $4); print $4 }
-  '
-}
-
-# Average RPM across every "Fan*" SDR entry iDRAC reports — the actual
-# physical result, as opposed to the percentage we asked for. Useful since
-# speed(%) -> RPM -> airflow -> cooling is not necessarily linear.
-read_fan_rpm_avg() {
-  timeout "$READ_TIMEOUT" "$IPMI" sdr type fan 2>/dev/null | awk -F'|' '
-    {
-      gsub(/^[ \t]+|[ \t]+$/, "", $5)
-      split($5, a, " ")
-      if (a[1] ~ /^[0-9]+$/) { sum += a[1]; n++ }
-    }
-    END { if (n > 0) printf "%.0f", sum / n }
   '
 }
 
@@ -239,6 +268,33 @@ step_tier() {
   step_tier_speed="${SPEEDS[tier]}"
 }
 
+# Diagnostic check only — correction happens unconditionally every poll in
+# the main loop below (see the comment there for why: a baseline learned
+# from a run that's *already* stuck on poll one would never notice its own
+# baseline is bad, so this can't be the thing that fixes it). This just
+# gives the mismatch a name in the logs: `tier_min_rpm[tier]` is the
+# quietest RPM this run has ever measured while committed to this tier, and
+# once things have had RPM_SETTLE_POLLS to physically settle, an RPM well
+# above that baseline is worth a WARNING even though the unconditional
+# re-send is already handling it. Must be called directly (not via
+# `$(check_fan_rpm)`), same reason as step_tier: a subshell would discard
+# the `tier_min_rpm` mutation.
+check_fan_rpm() {
+  local rpm
+  rpm=$(read_fan_rpm_avg)
+  [[ "$rpm" =~ ^[0-9]+$ ]] || return 0   # best-effort: a failed read just skips this poll's check
+
+  if [[ -z "${tier_min_rpm[$tier]:-}" ]] || (( rpm < tier_min_rpm[tier] )); then
+    tier_min_rpm[tier]="$rpm"
+    return 0
+  fi
+
+  if (( polls_since_tier_change >= RPM_SETTLE_POLLS )) \
+     && (( rpm * 10 > tier_min_rpm[tier] * RPM_MISMATCH_RATIO_X10 )); then
+    log "WARNING: fan speed mismatch: tier ${tier} (target ${target}%) commanded but actual RPM=${rpm} (quietest seen at this tier: ${tier_min_rpm[tier]}) — this poll's re-assert should correct it"
+  fi
+}
+
 on_signal() {
   log "signal received, restoring automatic fan control before exit"
   set_automatic
@@ -267,10 +323,29 @@ while true; do
           log "temp gpu=${gpu}C cpu=${cpu}C max=${max_t}C -> fan speed ${last_speed}% -> ${target}%"
           if set_manual_speed "$target"; then
             last_speed="$target"
+            polls_since_tier_change=0
           else
             emergency_response "ipmitool command to set fan speed ${target}% failed"
           fi
+        else
+          polls_since_tier_change=$(( polls_since_tier_change + 1 ))
+          # Backstop: re-send the same command every poll even when nothing
+          # changed, the same cadence temperature itself gets re-checked at.
+          # This is what actually closes the gap that let fans get stuck at
+          # a high floor for two days straight: a command sent exactly once
+          # at tier-entry has no way to recover if something (iDRAC's own
+          # cooling policy, most likely) silently overrides or drops it
+          # afterward — nothing was ever wrong from this script's point of
+          # view, because it never checked again. A failed re-send here is
+          # logged but not fatal: the tier was already established
+          # successfully at least once, so one blip isn't the same
+          # emergency as never having established it at all.
+          if ! set_manual_speed "$target"; then
+            log "WARNING: re-asserting fan speed ${target}% failed (ipmitool) — will retry next poll"
+          fi
         fi
+
+        [[ "$panicked" -eq 0 ]] && check_fan_rpm
       fi
     fi
   else
