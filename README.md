@@ -85,6 +85,7 @@ hardware safety limit, not a comfort preference, so no profile can relax it.
 | `silent` | Quietest. Tolerates running warmer within each tier before ramping up. |
 | `balanced` (default) | Middle ground; the values this project ships with. |
 | `performance` | Ramps sooner and harder to keep temps lower, at the cost of more fan noise even under light load. |
+| `pi` | Closed-loop control instead of tiers: holds a target temperature. See [The `pi` profile](#the-pi-profile). |
 
 ```bash
 FAN_PROFILE=silent DRY_RUN=1 ./fan-noise-guard.sh   # try it without touching hardware
@@ -100,6 +101,30 @@ sudo systemctl restart fan-noise-guard.service
 
 An unrecognized `FAN_PROFILE` value fails fast at startup with a clear error
 rather than silently falling back to a different profile.
+
+## The `pi` profile
+
+Instead of stepping between tiers, `pi` (PID, despite the name) adjusts the
+fan in roughly 1% increments to hold the GPU at `PI_TARGET_C` (default 62°C)
+and the CPUs at `PI_CPU_TARGET_C` (default 70°C). Both can be set in
+`/etc/default/fan-noise-guard`.
+
+- **PI + derivative:** corrects the temperature error, and reacts to a change
+  of 2°C or more across two readings.
+- **Power feedforward:** averages the last three GPU power readings and sets a
+  minimum fan speed intended to keep the GPU from settling above
+  `FF_LIMIT_C`, using the chassis inlet temperature (`ipmitool sdr type
+  temperature`, sensor `Inlet Temp`; 30°C is assumed if it can't be read).
+- **Integral reset:** about a minute after a load ends, the integral drops to
+  its idle value so the fans don't stay high.
+- **Backstops:** at least 60% from 75°C and 100% from 78°C. `PANIC_C` applies
+  as in every profile. The RPM mismatch warning is off in this profile.
+
+The thermal table (`FF_FAN`/`FF_R`), `PI_IDLE` and the gains were estimated
+on one machine: a PowerEdge R730 with a Tesla P40, at a 24-26°C inlet. Treat
+them as a starting point on anything else. GPU loads above 200 W and warm
+rooms have not been tested, and in a simple model a sustained 250 W can reach
+the panic limit.
 
 ## Tuning
 
@@ -151,12 +176,12 @@ sensor) — it already includes `gpu_power_w`, the two are not additive.
 
 This data is meant for offline analysis, not just record-keeping — it's
 what you'd need for actual system identification if you want to graduate
-past hand-tuned tiers to a closed-loop controller (e.g. PID on temperature
-error, with power draw as a feedforward term). Notably: you don't need to
-measure ambient room temperature to compensate for it. A feedback
-controller reacting to the measured component temperature corrects for
-*any* disturbance that shows up in that reading — room temp, dust buildup,
-airflow changes — without needing to know which one it was.
+past hand-tuned tiers to a closed-loop controller (the `pi` profile came out
+of this). A feedback controller reacting to the measured component
+temperature corrects for *any* disturbance that shows up in that reading —
+room temp, dust buildup, airflow changes — without needing to know which one
+it was. Feedforward acts before the temperature moves, so it does need the
+ambient, which `pi` takes from the inlet sensor.
 
 ## Safety notes
 
